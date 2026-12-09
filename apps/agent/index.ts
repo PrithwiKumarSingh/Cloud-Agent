@@ -1,25 +1,26 @@
-import type { ChatFunctionTool, ChatMessages, ChatResult, ChatToolCall } from "@openrouter/sdk/models";
-import { OpenRouter } from "@openrouter/sdk";
 import {resolve} from 'node:path'
+import OpenAI from "openai/index.js";
+import type { ChatCompletion, ChatCompletionMessageParam, ChatCompletionMessageToolCall, ChatCompletionTool } from "openai/resources/chat";
 
-const OPENROUTER_API_KEY = process.env.OPENROUTER_API_KEY;
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
-if(!OPENROUTER_API_KEY){
-    throw new Error("Set OPENROUTER_API_KEY in apps/agent/.env")
+if(!GEMINI_API_KEY){
+    throw new Error("Set GEMINI_API_KEY in apps/agent/.env")
 }
 
-const openRouter = new OpenRouter({
-    apiKey: OPENROUTER_API_KEY,
-})
+const client = new OpenAI({
+    apiKey: GEMINI_API_KEY,
+    baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/"
+});
 
-const TODO_APP_PATH = resolve(import.meta.dir, '../../todo-app')
+const autoSearch = resolve(import.meta.dir, '../../autosearch-suggestion')
 
-const tools: ChatFunctionTool[] = [
+const tools: ChatCompletionTool[] = [
     {
         type: 'function',
         function: {
             name: 'bash',
-            description: "Run a bash command and return its stdout, stderr and exit code. Use it to explore the filesystem (ls, cat, find, grep, etc)",
+            description: "Run a bash command and return its stdout, stderr and exit code.",
             parameters: {
                 type: 'object',
                 properties: {
@@ -43,25 +44,25 @@ async function runBash(command:string) {
     }
 }
 
-const messages: ChatMessages[] = [
+const messages: ChatCompletionMessageParam[] = [
     {
         role: 'system',
-        content: 'You are a helpful coding agent. Use the bash tool to explore files before answering questions about them.'
+        content: 'You are a helpful coding agent. Use the bash tool to explore files before answering questions about them. Give response in normal text not markdown formate.'
     },
     {
         role: 'user',
-        content: `Can you tell me more about the project ${TODO_APP_PATH}`
+        content: `add beautiful UI ${autoSearch} in this project to look frontend better. use tailwindcss to design things.`
     }
+    
 ]
 
-async function callLLM(messages:ChatMessages[]): Promise<ChatResult> {
-    const result = await openRouter.chat.send({
-        chatRequest: {
-            model: 'google/gemini-3.5-flash-lite',
-            tools,
-            messages,
-            stream: false,
-        }
+async function callLLM(messages:ChatCompletionMessageParam[]): Promise<ChatCompletion> {
+    const result = await client.chat.completions.create({
+        model : "gemini-3.5-flash-lite",
+        tools,
+        messages: messages,
+
+
     })
 
     if(!('choices' in result)){
@@ -79,7 +80,11 @@ async function callLLM(messages:ChatMessages[]): Promise<ChatResult> {
 }
 
 
-async function getToolResponse(toolCall:ChatToolCall): Promise<ChatMessages> {
+async function getToolResponse(toolCall:ChatCompletionMessageToolCall): Promise<ChatCompletionMessageParam> {
+
+    if(toolCall.type !== "function"){
+        throw new Error("Unsopported tool call type")
+    }
     
     if(toolCall.function.name !== 'bash'){
         throw new Error(`Unknown tool: ${toolCall.function.name}`)
@@ -92,12 +97,12 @@ async function getToolResponse(toolCall:ChatToolCall): Promise<ChatMessages> {
 
     return{
         role: 'tool',
-        toolCallId: toolCall.id,
+        tool_call_id: toolCall.id,
         content: JSON.stringify(toolResult),
     }
 }
 
-const maxItereations = 10; 
+const maxItereations = 30; 
 let iterationCount = 0; 
 let didReachMaxIterations = true;
 
@@ -111,7 +116,7 @@ while(iterationCount < maxItereations){
         throw new Error("Expected the model to return  choice")
     }
 
-    const toolCalls = choice.message.toolCalls;
+    const toolCalls = choice.message.tool_calls;
 
     if(!toolCalls || toolCalls.length === 0){
         didReachMaxIterations = false;
