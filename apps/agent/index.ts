@@ -1,7 +1,7 @@
 import {resolve} from 'node:path'
 import OpenAI from "openai/index.js";
 import type { ChatCompletion, ChatCompletionMessageParam, ChatCompletionMessageToolCall, ChatCompletionTool } from "openai/resources/chat";
-import {CommandExitError, Sandbox} from "e2b"
+import { Sandbox } from "@vercel/sandbox";
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
@@ -15,18 +15,27 @@ const client = new OpenAI({
 });
 
 const REPO_URL = "https://github.com/PrithwiKumarSingh/SwiggyProject"
-const REPO_PATH = "/home/user/SwiggyProject"
+const REPO_PATH = "/vercel/SwiggyProject";
 
 // Sandbox Implimentation 
-console.log("Starting sandbox....")
-const startTime = Date.now()
-const sandbox = await Sandbox.create();
-console.log(`It took ${(Date.now() - startTime) / 1000} seconds to start sandbox`)
-console.log(`Sandbox started ${sandbox.sandboxId}`)
+console.log("Starting sandbox....");
 
-console.log(`Cloning ${REPO_URL}...`)
+const startTime = Date.now();
 
-await sandbox.commands.run(`git clone --depth 1 ${REPO_URL} ${REPO_PATH} `, {timeoutMs: 120_000})
+const sandbox = await Sandbox.create({
+    resources: {
+        vcpus: 1,
+    },
+    timeout: 15 * 60 * 1000,
+    persistent: false,
+});
+
+console.log(
+    `It took ${(Date.now() - startTime) / 1000} seconds to start sandbox`
+);
+
+console.log("Sandbox started successfully");
+
 
 const baseTools: ChatCompletionTool[] = [
     {
@@ -89,21 +98,26 @@ async function runBash(command:string) {
     // const result = await Bun.$`bash -c ${command}`.nothrow().quiet();
     try {
 
-        const result = await sandbox.commands.run(command, {cwd: REPO_PATH})
+        const result = await sandbox.runCommand({
+            cmd: "bash",
+            args: ["-c", command],
+            cwd: REPO_PATH,
+            timeoutMs: 30_000,
+        })
 
         return {
-        exitCode: result.exitCode,
-        stdout: result.stdout.toString(),
-        stderr: result.stderr.toString(),
-    }
-    } catch (err) {
-        if(err instanceof CommandExitError){
-            return {
-                exitCode: err.exitCode,
-                stdout: err.stdout,
-                stderr: err.stderr
+                exitCode: result.exitCode,
+                stdout: await result.stdout(),
+                stderr: await result.stderr(),
             }
-        }
+    } catch (err) {
+        return {
+            exitCode: 1,
+            stdout: "",
+            stderr: err instanceof Error
+                ? err.message
+                : String(err),
+        };
     }
 
     
@@ -113,21 +127,33 @@ async function readFile(path:string) {
     // const result = await Bun.$`cat ${path}`.nothrow().quiet();
 
     try{
-    const content = await sandbox.files.read(path);
+        const absolutePath = resolve(REPO_PATH, path);
+
+        const content = await sandbox.readFileToBuffer({
+            path: absolutePath,
+        });
+
+        if (content === null) {
+            return {
+                exitCode: 1,
+                stdout: "",
+                stderr: `File not found: ${absolutePath}`,
+            };
+        }
 
     return {
         exitCode: 0,
-        stdout: content,
+        stdout: content.toString('utf8'),
         stderr: '',
     }
     }catch(err){
-        if(err instanceof CommandExitError){
-            return {
-                exitCode: 1,
-                stdout: '',
-                stderr: String(err)
-            }
-        }
+        return {
+            exitCode: 1,
+            stdout: "",
+            stderr: err instanceof Error
+                ? err.message
+                : String(err),
+        };
     }
 }
 
@@ -167,47 +193,79 @@ async function callLLM(messages:ChatCompletionMessageParam[], tools: ChatComplet
 }
 
 
-async function runTool(toolCall: ChatCompletionMessageToolCall, tools: ChatCompletionTool[]) {
+async function runTool(
+    toolCall: ChatCompletionMessageToolCall,
+    tools: ChatCompletionTool[]
+) {
+    if (toolCall.type !== "function") {
+        throw new Error("Not valid tool type");
+    }
 
-        if(toolCall.type !== 'function'){
-            throw new Error(" Not valid tool type")
+    const name = toolCall.function.name;
+
+    if (!tools.some(
+        (tool) => "function" in tool && tool.function.name === name
+    )) {
+        return {
+            exitCode: 1,
+            stdout: "",
+            stderr: `Unknown tool: ${name}`
+        };
+    }
+
+    if (name === "sub_agent") {
+        const { task } = JSON.parse(
+            toolCall.function.arguments
+        ) as { task: string };
+
+        console.log(`Tool: SubAgent > ${task}`);
+
+        return { result: await runSubAgent(task) };
+    }
+
+    let timer: ReturnType<typeof setTimeout> | undefined;
+
+    const timeout = new Promise<{
+        exitCode: number;
+        stdout: string;
+        stderr: string;
+    }>((resolve) => {
+        timer = setTimeout(() => {
+            console.log("Timeout received");
+
+            resolve({
+                exitCode: 124,
+                stdout: "",
+                stderr: "Timeout while running the tool"
+            });
+        }, 30_000);
+    });
+
+    const run = async () => {
+        if (name === "bash") {
+            const { command } = JSON.parse(
+                toolCall.function.arguments
+            ) as { command: string };
+
+            console.log(`Tool: Bash $ ${command}`);
+
+            return runBash(command);
         }
-        const name = toolCall.function.name;
 
-        if (!tools.some((tool) => 'function' in tool && tool.function.name === name)) {
-            return { exitCode: 1, stdout: '', stderr: `Unknown tool: ${name}` };
-        }
+        const { path } = JSON.parse(
+            toolCall.function.arguments
+        ) as { path: string };
 
-        if (name === 'sub_agent') {
-            const { task } = JSON.parse(toolCall.function.arguments) as { task: string };
-            console.log(`Tool: SubAgent > ${task}`);
-            return { result: await runSubAgent(task) };
-        }
+        console.log(`Tool: ReadFile ${path}`);
 
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        const timeout = new Promise<{ stdout: string }>((resolve) => {
-            timer = setTimeout(() => {
-            console.log('timeout received');
-            resolve({ stdout: 'Timeout while running the tool' });
-            }, 30000);
-        });
+        return readFile(path);
+    };
 
-        const run = async () => {
-            if (name === 'bash') {
-                const { command } = JSON.parse(toolCall.function.arguments) as { command: string };
-                console.log(`Tool: Bash $ ${command}`);
-                return runBash(command);
-                }
-                const { path } = JSON.parse(toolCall.function.arguments) as { path: string };
-                console.log(`Tool: ReadFile ${path}`);
-                return readFile(path);
-            };
-
-        try {
-            return await Promise.race([run(), timeout]);
-        } finally {
-            clearTimeout(timer);
-        }
+    try {
+        return await Promise.race([run(), timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
 }
 
 async function getToolResponse(toolCall: ChatCompletionMessageToolCall, tools: ChatCompletionTool[]): Promise<ChatCompletionMessageParam> {
@@ -233,7 +291,7 @@ async function sumarizeMessages(messages:ChatCompletionMessageParam[]) {
     console.log(`Summarizing ${history.length} messages...`);
 
     const result = await client.chat.completions.create({
-        model: "gpt-4o-mini",
+        model: "gemini-3.5-flash-lite",
         messages: [
             {
                 role: 'system',
@@ -314,8 +372,51 @@ async function runSubAgent(task: string) {
     return result ?? 'The sub-agent did not produce a result.';
 }
 
-const finalAnswer = await runAgent(messages, mainTools, 50, 'main');
+try {
+    console.log(`Cloning ${REPO_URL}...`);
 
-console.log(finalAnswer);
+    const cloneResult = await sandbox.runCommand({
+        cmd: "git",
+        args: [
+            "clone",
+            "--depth",
+            "1",
+            REPO_URL,
+            REPO_PATH,
+        ],
+        timeoutMs: 120_000,
+    });
 
-await sandbox.kill();
+    if (cloneResult.exitCode !== 0) {
+        throw new Error(
+            `Git clone failed: ${await cloneResult.stderr()}`
+        );
+    }
+
+    console.log("Repository cloned successfully");
+
+     // Test Bash tool
+    // const bashTest = await runBash("pwd && ls -la");
+    // console.log("Bash Test:", bashTest);
+
+    // // Test file reading tool
+    // const fileTest = await readFile("package.json");
+    // console.log("File Test:", fileTest);
+
+
+    const finalAnswer = await runAgent(
+        messages,
+        mainTools,
+        50,
+        "main"
+    );
+
+    console.log(finalAnswer);
+
+} finally {
+    console.log("Stopping sandbox...");
+
+    await sandbox.stop();
+
+    console.log("Sandbox stopped successfully");
+}

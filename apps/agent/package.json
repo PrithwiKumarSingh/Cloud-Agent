@@ -3,14 +3,22 @@
   "module": "index.ts",
   "type": "module",
   "private": true,
+  
   "devDependencies": {
-    "@types/bun": "latest"
+    "@types/bun": "latest",
+    "tsx": "^4.23.16"
   },
+    "scripts": {
+      "dev": "node --env-file=.env --env-file=.env.local --import tsx index.ts",
+      "start": "node --env-file=.env --env-file=.env.local --import tsx index.ts",
+      "check-types": "tsc --noEmit"
+  },
+  
   "peerDependencies": {
     "typescript": "^5"
   },
   "dependencies": {
     "@openrouter/sdk": "^1.5.197",
-    "e2b": "^2.68.0"
+    "@vercel/sandbox": "^5.4.1"
   }
 }
