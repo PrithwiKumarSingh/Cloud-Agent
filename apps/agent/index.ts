@@ -31,6 +31,22 @@ const tools: ChatCompletionTool[] = [
                 required: ['command'],
             }
         }
+    },
+    {
+        type: 'function',
+        function: {
+            name: 'read_file',
+            description: "Read the content of the file and return its content.",
+            parameters: {
+                type: 'object',
+                properties: {
+                    path: {
+                        type: 'string'
+                    },
+                },
+                required: ['path'],
+            }
+        }
     }
 ]
 
@@ -44,14 +60,24 @@ async function runBash(command:string) {
     }
 }
 
+async function readFile(path:string) {
+    const result = await Bun.$`cat ${path}`.nothrow().quiet();
+
+    return {
+        exitCode: result.exitCode,
+        stdout: result.stdout.toString(),
+        stderr: result.stderr.toString(),
+    }
+}
+
 const messages: ChatCompletionMessageParam[] = [
     {
         role: 'system',
-        content: 'You are a helpful coding agent. Use the bash tool to explore files before answering questions about them. Give response in normal text not markdown formate.'
+        content: 'You are a helpful coding agent. Use the tools and complete the task. that user want to know or do that. Give response in normal text not markdown formate.'
     },
     {
         role: 'user',
-        content: `add beautiful UI ${autoSearch} in this project to look frontend better. use tailwindcss to design things.`
+        content: `explain ${autoSearch} this project. i want to know everything about this project.`
     }
     
 ]
@@ -82,24 +108,58 @@ async function callLLM(messages:ChatCompletionMessageParam[]): Promise<ChatCompl
 
 async function getToolResponse(toolCall:ChatCompletionMessageToolCall): Promise<ChatCompletionMessageParam> {
 
-    if(toolCall.type !== "function"){
-        throw new Error("Unsopported tool call type")
-    }
+        if(toolCall.type !== "function"){
+            throw new Error("toolCall is not funtion type")
+        }
+
+        let resolved = false
+
+        return new Promise(async(resolve)=>{
+
+            let timer = setTimeout(()=>{
+                if(!resolved){
+                    resolve({
+                        role: 'tool',
+                        tool_call_id: toolCall.id,
+                        content: JSON.stringify({
+                            stderr: "Timeout while running tool"
+                        }),
+                    })
+                }
+            }, 5000)
+
+            if(toolCall.function.name === "bash"){
+
+            const {command} = JSON.parse(toolCall.function.arguments) as {command: string}
+            console.log(`$ ${command}`)
+            const toolResult = await runBash(command);
+
+            resolved = true
+            clearTimeout(timer)
+            resolve({
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                content: JSON.stringify(toolResult),
+            })
+        }else if(toolCall.function.name == "read_file"){
+            const {path} = JSON.parse(toolCall.function.arguments) as {path: string}
+            console.log(`$ toolCall: ReadFile ${path}`)
+            const toolResult = await readFile(path);
+
+            resolved = true
+            clearTimeout(timer)
+            resolve({
+                role: 'tool',
+                tool_call_id: toolCall.id,
+                content: JSON.stringify(toolResult),
+            })
+        }
+        })
+
+        
+
+        
     
-    if(toolCall.function.name !== 'bash'){
-        throw new Error(`Unknown tool: ${toolCall.function.name}`)
-    }
-
-    const {command} = JSON.parse(toolCall.function.arguments) as {command: string}
-
-    console.log(`$ ${command}`)
-    const toolResult = await runBash(command);
-
-    return{
-        role: 'tool',
-        tool_call_id: toolCall.id,
-        content: JSON.stringify(toolResult),
-    }
 }
 
 const maxItereations = 30; 
