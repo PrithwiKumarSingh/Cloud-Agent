@@ -10,6 +10,7 @@
     "typescript": "^5"
   },
   "dependencies": {
-    "@openrouter/sdk": "^1.5.197"
+    "@openrouter/sdk": "^1.5.197",
+    "e2b": "^2.68.0"
   }
 }
