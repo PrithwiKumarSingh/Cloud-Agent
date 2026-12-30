@@ -2,6 +2,8 @@ import {resolve} from 'node:path'
 import OpenAI from "openai/index.js";
 import type { ChatCompletion, ChatCompletionMessageParam, ChatCompletionMessageToolCall, ChatCompletionTool } from "openai/resources/chat";
 import { Sandbox } from "@vercel/sandbox";
+import { createInstallationToken, getAppBotIdentity, revokeInstallationToken } from './github';
+import { readFile as readLocalFile } from 'node:fs/promises';
 
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
 
@@ -14,27 +16,72 @@ const client = new OpenAI({
     baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/"
 });
 
-const REPO_URL = "https://github.com/PrithwiKumarSingh/SwiggyProject"
+const { GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH, GITHUB_INSTALLATION_ID } = process.env;
+
+if (!GITHUB_APP_ID || !GITHUB_APP_PRIVATE_KEY_PATH || !GITHUB_INSTALLATION_ID) {
+  throw new Error('Set GITHUB_APP_ID, GITHUB_APP_PRIVATE_KEY_PATH and GITHUB_INSTALLATION_ID in apps/agent/.env');
+}
+
+
+const REPO_OWNER = 'PrithwiKumarSingh';
+const REPO_NAME = 'SwiggyProject';
+const REPO_URL = `https://github.com/${REPO_OWNER}/${REPO_NAME}`;
 const REPO_PATH = "/vercel/SwiggyProject";
 
-// Sandbox Implimentation 
-console.log("Starting sandbox....");
+const githubApp = {
+  appId: GITHUB_APP_ID,
+  privateKey: await readLocalFile(
+    GITHUB_APP_PRIVATE_KEY_PATH,
+    'utf8'
+  ),
+};
 
+console.log('Minting GitHub installation token...');
+const githubToken = await createInstallationToken(githubApp, GITHUB_INSTALLATION_ID, REPO_NAME);
+const botIdentity = await getAppBotIdentity(githubApp, githubToken.token);
+console.log(`GitHub token expires at ${githubToken.expiresAt}`);
+
+
+
+// Sandbox Implimentation 
+console.log('Starting sandbox...');
 const startTime = Date.now();
 
 const sandbox = await Sandbox.create({
-    resources: {
-        vcpus: 1,
-    },
-    timeout: 15 * 60 * 1000,
-    persistent: false,
+  resources: {
+    vcpus: 1,
+  },
+  timeout: 15 * 60 * 1000,
+  persistent: false,
+  env: {
+    GITHUB_TOKEN: githubToken.token,
+    GH_TOKEN: githubToken.token,
+  },
 });
 
-console.log(
-    `It took ${(Date.now() - startTime) / 1000} seconds to start sandbox`
-);
+console.log(`It took ${(Date.now() - startTime) / 1000} seconds to start the sandbox`);
+console.log('Sandbox started successfully');
 
-console.log("Sandbox started successfully");
+// read the token from the env at use time so it is never written into .git/config
+
+const gitConfigResult = await sandbox.runCommand({
+  cmd: 'bash',
+  args: [
+    '-c',
+    [
+      `git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'`,
+      `git config --global user.name '${botIdentity.name}'`,
+      `git config --global user.email '${botIdentity.email}'`,
+    ].join(' && '),
+  ],
+  timeoutMs: 30_000,
+});
+
+if (gitConfigResult.exitCode !== 0) {
+  throw new Error(
+    `Git configuration failed: ${await gitConfigResult.stderr()}`
+  );
+}
 
 
 const baseTools: ChatCompletionTool[] = [
@@ -160,11 +207,11 @@ async function readFile(path:string) {
 const messages: ChatCompletionMessageParam[] = [
     {
         role: 'system',
-        content: 'You are a helpful coding agent. Use the tools and complete the task. that user want to know or do that. Give response in normal text not markdown formate.'
+        content: `You are a helpful coding agent running inside a sandbox. Use the bash tool to explore files before answering questions about them. For difficult, self-contained subtasks (deep investigations, tracing logic across many files), delegate to the sub_agent tool with a complete task description. The working directory is ${REPO_PATH}, a clone of ${REPO_OWNER}/${REPO_NAME}. Git is authenticated, so you can push branches to origin. To open a pull request, push a new branch (never push to the default branch) and call the GitHub API with the token in $GITHUB_TOKEN, e.g. curl -X POST -H "Authorization: Bearer $GITHUB_TOKEN" -H "Accept: application/vnd.github+json" https://api.github.com/repos/${REPO_OWNER}/${REPO_NAME}/pulls -d '{"title":"...","head":"<branch>","base":"<default branch>","body":"..."}'. Never print or log the token.`
     },
     {
         role: 'user',
-        content: `explain ${REPO_PATH} this repo. i want to know everything about this repo.`
+        content: `Can you update the readme of this to make it a lil more readable. No need to spend too much time doing it. ${REPO_PATH}.`
     }
     
 ]
@@ -373,6 +420,27 @@ async function runSubAgent(task: string) {
 }
 
 try {
+    // Configure Git
+    const gitConfigResult = await sandbox.runCommand({
+        cmd: 'bash',
+        args: [
+            '-c',
+            [
+                `git config --global credential.helper '!f() { echo username=x-access-token; echo "password=$GITHUB_TOKEN"; }; f'`,
+                `git config --global user.name '${botIdentity.name}'`,
+                `git config --global user.email '${botIdentity.email}'`,
+            ].join(' && '),
+        ],
+        timeoutMs: 30_000,
+    });
+
+    if (gitConfigResult.exitCode !== 0) {
+        throw new Error(
+            `Git configuration failed: ${await gitConfigResult.stderr()}`
+        );
+    }
+
+    // Clone repository
     console.log(`Cloning ${REPO_URL}...`);
 
     const cloneResult = await sandbox.runCommand({
@@ -395,15 +463,7 @@ try {
 
     console.log("Repository cloned successfully");
 
-     // Test Bash tool
-    // const bashTest = await runBash("pwd && ls -la");
-    // console.log("Bash Test:", bashTest);
-
-    // // Test file reading tool
-    // const fileTest = await readFile("package.json");
-    // console.log("File Test:", fileTest);
-
-
+    // Run main agent
     const finalAnswer = await runAgent(
         messages,
         mainTools,
@@ -414,9 +474,12 @@ try {
     console.log(finalAnswer);
 
 } finally {
-    console.log("Stopping sandbox...");
-
-    await sandbox.stop();
-
-    console.log("Sandbox stopped successfully");
+    try {
+        console.log("Stopping sandbox...");
+        await sandbox.stop();
+        console.log("Sandbox stopped successfully");
+    } finally {
+        await revokeInstallationToken(githubToken.token);
+        console.log("GitHub installation token revoked");
+    }
 }
